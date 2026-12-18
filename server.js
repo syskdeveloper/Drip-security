@@ -7,27 +7,14 @@ const app = express();
 
 app.set("trust proxy", 1);
 
-// CORS
 app.use(cors({
-    origin: [
-        "https://hoppscotch.io"
-    ],
+    origin: ["https://hoppscotch.io"],
     methods: ["GET", "POST", "OPTIONS"],
     allowedHeaders: ["Content-Type"]
 }));
 
-// Leitura dos dados
 app.use(express.json({ limit: "10kb" }));
-app.use(express.text({
-    type: "text/plain",
-    limit: "10kb"
-}));
-app.use(express.urlencoded({
-    extended: false,
-    limit: "10kb"
-}));
 
-// Limite de requisições
 const limiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 10,
@@ -35,16 +22,24 @@ const limiter = rateLimit({
     legacyHeaders: false
 });
 
-// Página inicial
+const BANNER_URL =
+    "https://i.pinimg.com/1200x/e3/c4/42/e3c442e2990606859b9a52615a665293.jpg";
+
 app.get("/", (req, res) => {
     res.json({
         name: "Drip Security",
         status: "online",
-        version: "1.1.0"
+        version: "2.0.0"
     });
 });
 
-// Relatórios
+function clean(value, maxLength = 100) {
+    return String(value)
+        .replace(/[\r\n]/g, " ")
+        .replace(/@/g, "@\u200b")
+        .slice(0, maxLength);
+}
+
 app.post("/report", limiter, async (req, res) => {
     try {
         const webhook = process.env.WEBHOOK_URL;
@@ -55,116 +50,174 @@ app.post("/report", limiter, async (req, res) => {
             });
         }
 
-        // Aceita JSON enviado como texto
-        let body = req.body;
+        const webhookURL = new URL(webhook);
 
-        if (typeof body === "string") {
-            try {
-                body = JSON.parse(body);
-            } catch {
+        if (
+            webhookURL.protocol !== "https:" ||
+            webhookURL.hostname !== "discord.com" ||
+            !webhookURL.pathname.startsWith("/api/webhooks/")
+        ) {
+            return res.status(500).json({
+                error: "Webhook inválido"
+            });
+        }
+
+        const {
+            username,
+            userId,
+            placeId,
+            gameName,
+            accountAge
+        } = req.body || {};
+
+        const fields = [
+            ["username", username, 50],
+            ["userId", userId, 30],
+            ["placeId", placeId, 30],
+            ["gameName", gameName, 100]
+        ];
+
+        for (const [name, value, max] of fields) {
+            if (
+                typeof value !== "string" ||
+                value.length === 0 ||
+                value.length > max
+            ) {
                 return res.status(400).json({
-                    error: "JSON inválido"
+                    error: "Dados inválidos: " + name
                 });
             }
         }
 
-        if (
-            !body ||
-            typeof body !== "object" ||
-            Array.isArray(body)
-        ) {
+        if (!/^\d+$/.test(userId) || !/^\d+$/.test(placeId)) {
             return res.status(400).json({
-                error: "Corpo JSON ausente ou inválido"
+                error: "ID inválido"
             });
         }
 
-        const username = body.username;
-        const userId = body.userId;
-        const placeId = body.placeId;
-        const gameName = body.gameName;
+        const safeUsername = clean(username, 50);
+        const safeGameName = clean(gameName, 100);
 
-        // Validação
-        if (
-            typeof username !== "string" ||
-            !username.trim() ||
-            username.length > 50
-        ) {
-            return res.status(400).json({
-                error: "Dados inválidos: username"
-            });
+        const safeAccountAge =
+            Number.isInteger(accountAge) &&
+            accountAge >= 0 &&
+            accountAge <= 100000
+                ? accountAge + " days"
+                : "Not provided";
+
+        let avatarURL = null;
+
+        try {
+            const avatarResponse = await fetch(
+                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" +
+                encodeURIComponent(userId) +
+                "&size=420x420&format=Png&isCircular=true"
+            );
+
+            if (avatarResponse.ok) {
+                const avatarData = await avatarResponse.json();
+
+                if (
+                    avatarData.data &&
+                    avatarData.data[0] &&
+                    avatarData.data[0].state === "Completed"
+                ) {
+                    avatarURL = avatarData.data[0].imageUrl;
+                }
+            }
+        } catch (error) {
+            console.warn("[DRIP] Avatar indisponível:", error.message);
         }
 
-        // IDs podem ser números ou strings
-        const validId = (value) =>
-            (typeof value === "string" ||
-             typeof value === "number") &&
-            String(value).length > 0 &&
-            String(value).length <= 30;
+        const gameLink =
+            "https://www.roblox.com/games/" + placeId;
 
-        if (!validId(userId)) {
-            return res.status(400).json({
-                error: "Dados inválidos: userId"
-            });
-        }
+        const Embed = {
+            color: 0xB51220,
 
-        if (!validId(placeId)) {
-            return res.status(400).json({
-                error: "Dados inválidos: placeId"
-            });
-        }
+            author: {
+                name: "DRIP CLIENT  •  PLAYER SESSION",
+                ...(avatarURL ? { icon_url: avatarURL } : {})
+            },
 
-        if (
-            typeof gameName !== "string" ||
-            !gameName.trim() ||
-            gameName.length > 100
-        ) {
-            return res.status(400).json({
-                error: "Dados inválidos: gameName"
-            });
-        }
+            title: "Execution Report",
 
-        // Envio ao Discord
+            description:
+                "A new player session has been registered.\n" +
+                "━━━━━━━━━━━━━━━━━━━━",
+
+            fields: [
+                {
+                    name: "PLAYER",
+                    value: "```" + safeUsername + "```",
+                    inline: true
+                },
+                {
+                    name: "ACCOUNT AGE",
+                    value: "```" + safeAccountAge + "```",
+                    inline: true
+                },
+                {
+                    name: "PLAYER ID",
+                    value: "```" + userId + "```",
+                    inline: false
+                },
+                {
+                    name: "EXPERIENCE",
+                    value: "```" + safeGameName + "```",
+                    inline: false
+                },
+                {
+                    name: "PLACE ID",
+                    value: "```" + placeId + "```",
+                    inline: true
+                },
+                {
+                    name: "GAME LINK",
+                    value: "[Join Experience](" + gameLink + ")",
+                    inline: true
+                }
+            ],
+
+            ...(avatarURL
+                ? {
+                    thumbnail: {
+                        url: avatarURL
+                    }
+                }
+                : {}),
+
+            image: {
+                url: BANNER_URL
+            },
+
+            footer: {
+                text: "DRIP CLIENT  •  EXECUTION LOGGER"
+            },
+
+            timestamp: new Date().toISOString()
+        };
+
+        const Payload = {
+            username: "Drip Client",
+            allowed_mentions: {
+                parse: []
+            },
+            embeds: [Embed]
+        };
+
         const discordResponse = await fetch(webhook, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify({
-                allowed_mentions: {
-                    parse: []
-                },
-                embeds: [{
-                    title: "Drip Client | Execution Report",
-                    color: 0x8B0000,
-                    fields: [
-                        {
-                            name: "Player",
-                            value: username
-                        },
-                        {
-                            name: "User ID",
-                            value: String(userId)
-                        },
-                        {
-                            name: "Experience",
-                            value: gameName
-                        },
-                        {
-                            name: "Place ID",
-                            value: String(placeId)
-                        }
-                    ],
-                    footer: {
-                        text: "Drip Security"
-                    },
-                    timestamp: new Date().toISOString()
-                }]
-            })
+            body: JSON.stringify(Payload),
+            signal: AbortSignal.timeout(10000)
         });
 
         if (!discordResponse.ok) {
             console.error(
-                "Discord status:",
+                "[DRIP] Discord status:",
                 discordResponse.status
             );
 
@@ -173,13 +226,15 @@ app.post("/report", limiter, async (req, res) => {
             });
         }
 
+        console.log("[DRIP] Relatório enviado:", safeUsername);
+
         return res.json({
             success: true,
             message: "Relatório enviado"
         });
 
     } catch (error) {
-        console.error("Report error:", error.message);
+        console.error("[DRIP] Report error:", error);
 
         return res.status(500).json({
             error: "Erro interno"
@@ -187,26 +242,10 @@ app.post("/report", limiter, async (req, res) => {
     }
 });
 
-// Erros de JSON
-app.use((err, req, res, next) => {
-    if (err instanceof SyntaxError && err.status === 400) {
-        return res.status(400).json({
-            error: "JSON inválido"
-        });
-    }
-
-    console.error("Server error:", err.message);
-
-    return res.status(500).json({
-        error: "Erro interno"
-    });
-});
-
-// Inicialização
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
     console.log(
-        `Drip Security online na porta ${PORT}`
+        "[DRIP SECURITY] Online na porta " + PORT
     );
 });
