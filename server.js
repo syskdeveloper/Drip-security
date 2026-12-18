@@ -1,11 +1,20 @@
 
 const express = require("express");
+const cors = require("cors");
 const { rateLimit } = require("express-rate-limit");
 
 const app = express();
 
+// Configurações
+app.use(cors({
+    origin: "https://hoppscotch.io",
+    methods: ["GET", "POST"],
+    allowedHeaders: ["Content-Type"]
+}));
+
 app.use(express.json({ limit: "10kb" }));
 
+// Limite de requisições
 const limiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 10,
@@ -13,7 +22,7 @@ const limiter = rateLimit({
     legacyHeaders: false
 });
 
-// Status da API
+// Página inicial
 app.get("/", (req, res) => {
     res.json({
         name: "Drip Security",
@@ -22,7 +31,7 @@ app.get("/", (req, res) => {
     });
 });
 
-// Receber relatório
+// Endpoint de relatórios
 app.post("/report", limiter, async (req, res) => {
     try {
         const webhook = process.env.WEBHOOK_URL;
@@ -38,7 +47,7 @@ app.post("/report", limiter, async (req, res) => {
             userId,
             placeId,
             gameName
-        } = req.body;
+        } = req.body || {};
 
         const fields = [
             ["username", username, 50],
@@ -98,6 +107,11 @@ app.post("/report", limiter, async (req, res) => {
         });
 
         if (!discordResponse.ok) {
+            console.error(
+                "Discord status:",
+                discordResponse.status
+            );
+
             return res.status(502).json({
                 error: "Falha ao enviar relatório"
             });
@@ -109,7 +123,7 @@ app.post("/report", limiter, async (req, res) => {
         });
 
     } catch (error) {
-        console.error(error.message);
+        console.error("Report error:", error.message);
 
         return res.status(500).json({
             error: "Erro interno"
@@ -117,8 +131,11 @@ app.post("/report", limiter, async (req, res) => {
     }
 });
 
+// Inicialização
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-    console.log(`Drip Security online na porta ${PORT}`);
+    console.log(
+        `Drip Security online na porta ${PORT}`
+    );
 });
