@@ -5,13 +5,19 @@ const { rateLimit } = require("express-rate-limit");
 
 const app = express();
 
-// Configurações
+// Configuração para hospedagem Render
+app.set("trust proxy", 1);
+
+// CORS
 app.use(cors({
-    origin: "https://hoppscotch.io",
-    methods: ["GET", "POST"],
+    origin: [
+        "https://hoppscotch.io"
+    ],
+    methods: ["GET", "POST", "OPTIONS"],
     allowedHeaders: ["Content-Type"]
 }));
 
+// Interpretar JSON
 app.use(express.json({ limit: "10kb" }));
 
 // Limite de requisições
@@ -31,7 +37,7 @@ app.get("/", (req, res) => {
     });
 });
 
-// Endpoint de relatórios
+// Relatórios
 app.post("/report", limiter, async (req, res) => {
     try {
         const webhook = process.env.WEBHOOK_URL;
@@ -63,7 +69,7 @@ app.post("/report", limiter, async (req, res) => {
                 value.length > max
             ) {
                 return res.status(400).json({
-                    error: "Dados inválidos"
+                    error: "Dados inválidos: " + name
                 });
             }
         }
@@ -81,22 +87,10 @@ app.post("/report", limiter, async (req, res) => {
                     title: "Drip Client | Execution Report",
                     color: 0x8B0000,
                     fields: [
-                        {
-                            name: "Player",
-                            value: username
-                        },
-                        {
-                            name: "User ID",
-                            value: userId
-                        },
-                        {
-                            name: "Experience",
-                            value: gameName
-                        },
-                        {
-                            name: "Place ID",
-                            value: placeId
-                        }
+                        { name: "Player", value: username },
+                        { name: "User ID", value: userId },
+                        { name: "Experience", value: gameName },
+                        { name: "Place ID", value: placeId }
                     ],
                     footer: {
                         text: "Drip Security"
@@ -123,7 +117,7 @@ app.post("/report", limiter, async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Report error:", error.message);
+        console.error("Report error:", error);
 
         return res.status(500).json({
             error: "Erro interno"
@@ -135,7 +129,5 @@ app.post("/report", limiter, async (req, res) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-    console.log(
-        `Drip Security online na porta ${PORT}`
-    );
+    console.log(`Drip Security online na porta ${PORT}`);
 });
