@@ -1,4 +1,3 @@
-
 const express = require("express");
 const cors = require("cors");
 const { rateLimit } = require("express-rate-limit");
@@ -40,6 +39,12 @@ function clean(value, maxLength = 100) {
         .slice(0, maxLength);
 }
 
+// Monta o deep link do Roblox com JobId
+function buildRobloxServerLink(placeId, jobId) {
+    if (!placeId || !jobId) return null;
+    return `roblox://placeId=${placeId}&gameInstanceId=${encodeURIComponent(jobId)}`;
+}
+
 app.post("/report", limiter, async (req, res) => {
     try {
         const webhook = process.env.WEBHOOK_URL;
@@ -67,7 +72,8 @@ app.post("/report", limiter, async (req, res) => {
             userId,
             placeId,
             gameName,
-            accountAge
+            accountAge,
+            jobId // <-- novo campo
         } = req.body || {};
 
         const fields = [
@@ -104,6 +110,14 @@ app.post("/report", limiter, async (req, res) => {
             accountAge <= 100000
                 ? accountAge + " days"
                 : "Not provided";
+
+        // JobId é opcional (servidor privado pode vir vazio)
+        const safeJobId =
+            typeof jobId === "string" && jobId.length > 0 && jobId.length <= 64
+                ? jobId.replace(/[^a-zA-Z0-9\-]/g, "")
+                : null;
+
+        const serverLink = buildRobloxServerLink(placeId, safeJobId);
 
         let avatarURL = null;
 
@@ -176,7 +190,29 @@ app.post("/report", limiter, async (req, res) => {
                     name: "GAME LINK",
                     value: "[Join Experience](" + gameLink + ")",
                     inline: true
-                }
+                },
+                // ---- NOVOS CAMPOS ----
+                ...(safeJobId
+                    ? [
+                        {
+                            name: "SERVER ID (JobId)",
+                            value: "```" + safeJobId + "```",
+                            inline: false
+                        },
+                        {
+                            name: "SERVER LINK",
+                            value: "```" + serverLink + "```",
+                            inline: false
+                        }
+                    ]
+                    : [
+                        {
+                            name: "SERVER ID (JobId)",
+                            value: "```Privado / não disponível```",
+                            inline: false
+                        }
+                    ])
+                // ---- FIM ----
             ],
 
             ...(avatarURL
