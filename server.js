@@ -12,8 +12,6 @@ app.use(cors({
     allowedHeaders: ["Content-Type"]
 }));
 
-app.use(express.json({ limit: "10kb" }));
-
 const limiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 10,
@@ -24,11 +22,14 @@ const limiter = rateLimit({
 const BANNER_URL =
     "https://i.pinimg.com/1200x/e3/c4/42/e3c442e2990606859b9a52615a665293.jpg";
 
+// Mesma chave do cliente Luau (recomendado: 16+ caracteres)
+const SECRET_KEY = process.env.XOR_SECRET;
+
 app.get("/", (req, res) => {
     res.json({
         name: "Drip Security",
         status: "online",
-        version: "2.0.0"
+        version: "3.0.0"
     });
 });
 
@@ -39,244 +40,357 @@ function clean(value, maxLength = 100) {
         .slice(0, maxLength);
 }
 
+// XOR byte a byte com chave repetida (deve espelhar o Luau)
+function xorBuffer(buf, key) {
+    const out = Buffer.alloc(buf.length);
+
+    for (let i = 0; i < buf.length; i++) {
+        out[i] = buf[i] ^ key.charCodeAt(i % key.length);
+    }
+
+    return out;
+}
+
 // Monta o deep link do Roblox com JobId
 function buildRobloxServerLink(placeId, jobId) {
     if (!placeId || !jobId) return null;
     return `roblox://placeId=${placeId}&gameInstanceId=${encodeURIComponent(jobId)}`;
 }
 
-app.post("/report", limiter, async (req, res) => {
-    try {
-        const webhook = process.env.WEBHOOK_URL;
+// Resolve o nome da experiencia a partir do placeId (Roblox API)
+async function resolveGameName(placeId) {
+    const universeRes = await fetch(
+        "https://apis.roblox.com/universes/v1/places/" +
+        encodeURIComponent(placeId) +
+        "/universe",
+        { signal: AbortSignal.timeout(8000) }
+    );
 
-        if (!webhook) {
-            return res.status(500).json({
-                error: "Webhook não configurado"
-            });
-        }
+    if (!universeRes.ok) throw new Error("Falha ao resolver universeId");
 
-        const webhookURL = new URL(webhook);
+    const universeData = await universeRes.json();
 
-        if (
-            webhookURL.protocol !== "https:" ||
-            webhookURL.hostname !== "discord.com" ||
-            !webhookURL.pathname.startsWith("/api/webhooks/")
-        ) {
-            return res.status(500).json({
-                error: "Webhook inválido"
-            });
-        }
+    if (!universeData.universeId) throw new Error("Universe nao encontrado");
 
-        const {
-            username,
-            userId,
-            placeId,
-            gameName,
-            accountAge,
-            jobId // <-- novo campo
-        } = req.body || {};
+    const gameRes = await fetch(
+        "https://games.roblox.com/v1/games?universeIds=" +
+        encodeURIComponent(universeData.universeId),
+        { signal: AbortSignal.timeout(8000) }
+    );
 
-        const fields = [
-            ["username", username, 50],
-            ["userId", userId, 30],
-            ["placeId", placeId, 30],
-            ["gameName", gameName, 100]
-        ];
+    if (!gameRes.ok) throw new Error("Falha ao resolver jogo");
 
-        for (const [name, value, max] of fields) {
+    const gameData = await gameRes.json();
+
+    const name =
+        gameData.data &&
+        gameData.data[0] &&
+        gameData.data[0].name;
+
+    if (typeof name !== "string" || name.length === 0) {
+        throw new Error("Experiencia nao encontrada");
+    }
+
+    return name;
+}
+
+app.post(
+    "/report",
+    limiter,
+    express.text({ limit: "10kb", type: "*/*" }),
+    async (req, res) => {
+        try {
+            if (!SECRET_KEY || SECRET_KEY.length < 8) {
+                throw new Error("XOR_SECRET nao configurado");
+            }
+
+            const webhook = process.env.WEBHOOK_URL;
+
+            if (!webhook) {
+                throw new Error("Webhook nao configurado");
+            }
+
+            const webhookURL = new URL(webhook);
+
             if (
-                typeof value !== "string" ||
-                value.length === 0 ||
-                value.length > max
+                webhookURL.protocol !== "https:" ||
+                webhookURL.hostname !== "discord.com" ||
+                !webhookURL.pathname.startsWith("/api/webhooks/")
             ) {
-                return res.status(400).json({
-                    error: "Dados inválidos: " + name
+                return res.status(500).json({
+                    error: "Webhook invalido"
                 });
             }
-        }
 
-        if (!/^\d+$/.test(userId) || !/^\d+$/.test(placeId)) {
-            return res.status(400).json({
-                error: "ID inválido"
-            });
-        }
+            // ==========================================================
+            // SERVER PIPELINE:
+            // Base64 decode -> XOR decrypt -> Base64 decode -> JSON parse
+            // Qualquer falha = 500
+            // ==========================================================
+            const rawBody = req.body;
 
-        const safeUsername = clean(username, 50);
-        const safeGameName = clean(gameName, 100);
+            if (
+                typeof rawBody !== "string" ||
+                rawBody.trim().length === 0 ||
+                rawBody.length > 8192
+            ) {
+                throw new Error("Payload vazio ou invalido");
+            }
 
-        const safeAccountAge =
-            Number.isInteger(accountAge) &&
-            accountAge >= 0 &&
-            accountAge <= 100000
-                ? accountAge + " days"
-                : "Not provided";
+            const cipher = Buffer.from(rawBody.trim(), "base64");
 
-        // JobId é opcional (servidor privado pode vir vazio)
-        const safeJobId =
-            typeof jobId === "string" && jobId.length > 0 && jobId.length <= 64
-                ? jobId.replace(/[^a-zA-Z0-9\-]/g, "")
-                : null;
+            if (cipher.length === 0) {
+                throw new Error("Base64 invalido");
+            }
 
-        const serverLink = buildRobloxServerLink(placeId, safeJobId);
+            const innerB64 = xorBuffer(cipher, SECRET_KEY).toString("utf8");
 
-        let avatarURL = null;
+            if (!/^[A-Za-z0-9+/=\s]+$/.test(innerB64)) {
+                throw new Error("Falha no XOR (chave incorreta?)");
+            }
 
-        try {
-            const avatarResponse = await fetch(
-                "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" +
-                encodeURIComponent(userId) +
-                "&size=420x420&format=Png&isCircular=true"
-            );
+            let jsonText;
 
-            if (avatarResponse.ok) {
-                const avatarData = await avatarResponse.json();
+            try {
+                jsonText = Buffer.from(innerB64, "base64").toString("utf8");
+            } catch (error) {
+                throw new Error("Base64 interno invalido");
+            }
 
+            let data;
+
+            try {
+                data = JSON.parse(jsonText);
+            } catch (error) {
+                throw new Error("JSON invalido");
+            }
+
+            if (!data || typeof data !== "object" || Array.isArray(data)) {
+                throw new Error("JSON invalido");
+            }
+            // ==========================================================
+
+            const {
+                username,
+                displayName,
+                userId,
+                accountAge,
+                placeId,
+                jobId
+            } = data;
+
+            const fields = [
+                ["username", username, 50],
+                ["displayName", displayName, 50],
+                ["userId", userId, 30],
+                ["placeId", placeId, 30]
+            ];
+
+            for (const [name, value, max] of fields) {
                 if (
-                    avatarData.data &&
-                    avatarData.data[0] &&
-                    avatarData.data[0].state === "Completed"
+                    typeof value !== "string" ||
+                    value.length === 0 ||
+                    value.length > max
                 ) {
-                    avatarURL = avatarData.data[0].imageUrl;
+                    return res.status(400).json({
+                        error: "Dados invalidos: " + name
+                    });
                 }
             }
-        } catch (error) {
-            console.warn("[DRIP] Avatar indisponível:", error.message);
-        }
 
-        const gameLink =
-            "https://www.roblox.com/games/" + placeId;
+            if (!/^\d+$/.test(userId) || !/^\d+$/.test(placeId)) {
+                return res.status(400).json({
+                    error: "ID invalido"
+                });
+            }
 
-        const Embed = {
-            color: 0xB51220,
+            const safeUsername = clean(username, 50);
+            const safeDisplayName = clean(displayName, 50);
 
-            author: {
-                name: "DRIP CLIENT  •  PLAYER SESSION",
-                ...(avatarURL ? { icon_url: avatarURL } : {})
-            },
+            const safeAccountAge =
+                Number.isInteger(accountAge) &&
+                accountAge >= 0 &&
+                accountAge <= 100000
+                    ? accountAge + " days"
+                    : "Not provided";
 
-            title: "Execution Report",
+            // JobId e opcional (servidor privado pode vir vazio)
+            const safeJobId =
+                typeof jobId === "string" && jobId.length > 0 && jobId.length <= 64
+                    ? jobId.replace(/[^a-zA-Z0-9\-]/g, "")
+                    : null;
 
-            description:
-                "A new player session has been registered.\n" +
-                "━━━━━━━━━━━━━━━━━━━━",
+            // Nome do jogo resolvido no servidor (só precisa de placeId)
+            const gameName = await resolveGameName(placeId);
+            const safeGameName = clean(gameName, 100);
 
-            fields: [
-                {
-                    name: "PLAYER",
-                    value: "```" + safeUsername + "```",
-                    inline: true
-                },
-                {
-                    name: "ACCOUNT AGE",
-                    value: "```" + safeAccountAge + "```",
-                    inline: true
-                },
-                {
-                    name: "PLAYER ID",
-                    value: "```" + userId + "```",
-                    inline: false
-                },
-                {
-                    name: "EXPERIENCE",
-                    value: "```" + safeGameName + "```",
-                    inline: false
-                },
-                {
-                    name: "PLACE ID",
-                    value: "```" + placeId + "```",
-                    inline: true
-                },
-                {
-                    name: "GAME LINK",
-                    value: "[Join Experience](" + gameLink + ")",
-                    inline: true
-                },
-                // ---- NOVOS CAMPOS ----
-                ...(safeJobId
-                    ? [
-                        {
-                            name: "SERVER ID (JobId)",
-                            value: "```" + safeJobId + "```",
-                            inline: false
-                        },
-                        {
-                            name: "SERVER LINK",
-                            value: "```" + serverLink + "```",
-                            inline: false
-                        }
-                    ]
-                    : [
-                        {
-                            name: "SERVER ID (JobId)",
-                            value: "```Privado / não disponível```",
-                            inline: false
-                        }
-                    ])
-                // ---- FIM ----
-            ],
+            const serverLink = buildRobloxServerLink(placeId, safeJobId);
 
-            ...(avatarURL
-                ? {
-                    thumbnail: {
-                        url: avatarURL
+            let avatarURL = null;
+
+            try {
+                const avatarResponse = await fetch(
+                    "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" +
+                    encodeURIComponent(userId) +
+                    "&size=420x420&format=Png&isCircular=true",
+                    { signal: AbortSignal.timeout(8000) }
+                );
+
+                if (avatarResponse.ok) {
+                    const avatarData = await avatarResponse.json();
+
+                    if (
+                        avatarData.data &&
+                        avatarData.data[0] &&
+                        avatarData.data[0].state === "Completed"
+                    ) {
+                        avatarURL = avatarData.data[0].imageUrl;
                     }
                 }
-                : {}),
+            } catch (error) {
+                console.warn("[DRIP] Avatar indisponivel:", error.message);
+            }
 
-            image: {
-                url: BANNER_URL
-            },
+            const gameLink =
+                "https://www.roblox.com/games/" + placeId;
 
-            footer: {
-                text: "DRIP CLIENT  •  EXECUTION LOGGER"
-            },
+            const Embed = {
+                color: 0xB51220,
 
-            timestamp: new Date().toISOString()
-        };
+                author: {
+                    name: "DRIP CLIENT  -  PLAYER SESSION",
+                    ...(avatarURL ? { icon_url: avatarURL } : {})
+                },
 
-        const Payload = {
-            username: "Drip Client",
-            allowed_mentions: {
-                parse: []
-            },
-            embeds: [Embed]
-        };
+                title: "Execution Report",
 
-        const discordResponse = await fetch(webhook, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify(Payload),
-            signal: AbortSignal.timeout(10000)
-        });
+                description:
+                    "A new player session has been registered.\n" +
+                    "------------------------------------",
 
-        if (!discordResponse.ok) {
-            console.error(
-                "[DRIP] Discord status:",
-                discordResponse.status
-            );
+                fields: [
+                    {
+                        name: "PLAYER",
+                        value: "```" + safeUsername + "```",
+                        inline: true
+                    },
+                    {
+                        name: "DISPLAY NAME",
+                        value: "```" + safeDisplayName + "```",
+                        inline: true
+                    },
+                    {
+                        name: "ACCOUNT AGE",
+                        value: "```" + safeAccountAge + "```",
+                        inline: true
+                    },
+                    {
+                        name: "PLAYER ID",
+                        value: "```" + userId + "```",
+                        inline: false
+                    },
+                    {
+                        name: "EXPERIENCE",
+                        value: "```" + safeGameName + "```",
+                        inline: false
+                    },
+                    {
+                        name: "PLACE ID",
+                        value: "```" + placeId + "```",
+                        inline: true
+                    },
+                    {
+                        name: "GAME LINK",
+                        value: "[Join Experience](" + gameLink + ")",
+                        inline: true
+                    },
+                    ...(safeJobId
+                        ? [
+                            {
+                                name: "SERVER ID (JobId)",
+                                value: "```" + safeJobId + "```",
+                                inline: false
+                            },
+                            {
+                                name: "SERVER LINK",
+                                value: "```" + serverLink + "```",
+                                inline: false
+                            }
+                        ]
+                        : [
+                            {
+                                name: "SERVER ID (JobId)",
+                                value: "```Privado / nao disponivel```",
+                                inline: false
+                            }
+                        ])
+                ],
 
-            return res.status(502).json({
-                error: "Falha ao enviar relatório"
+                ...(avatarURL
+                    ? {
+                        thumbnail: {
+                            url: avatarURL
+                        }
+                    }
+                    : {}),
+
+                image: {
+                    url: BANNER_URL
+                },
+
+                footer: {
+                    text: "DRIP CLIENT  -  EXECUTION LOGGER"
+                },
+
+                timestamp: new Date().toISOString()
+            };
+
+            const Payload = {
+                username: "Drip Client",
+                allowed_mentions: {
+                    parse: []
+                },
+                embeds: [Embed]
+            };
+
+            const discordResponse = await fetch(webhook, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify(Payload),
+                signal: AbortSignal.timeout(10000)
+            });
+
+            if (!discordResponse.ok) {
+                console.error(
+                    "[DRIP] Discord status:",
+                    discordResponse.status
+                );
+
+                return res.status(502).json({
+                    error: "Falha ao enviar relatorio"
+                });
+            }
+
+            console.log("[DRIP] Relatorio enviado:", safeUsername);
+
+            return res.json({
+                success: true,
+                message: "Relatorio enviado"
+            });
+
+        } catch (error) {
+            // Qualquer falha no pipeline de descriptografia/decodificacao
+            // ou no resolve do jogo cai aqui -> 500
+            console.error("[DRIP] Report error:", error.message);
+
+            return res.status(500).json({
+                error: "Erro interno"
             });
         }
-
-        console.log("[DRIP] Relatório enviado:", safeUsername);
-
-        return res.json({
-            success: true,
-            message: "Relatório enviado"
-        });
-
-    } catch (error) {
-        console.error("[DRIP] Report error:", error);
-
-        return res.status(500).json({
-            error: "Erro interno"
-        });
     }
-});
+);
 
 const PORT = process.env.PORT || 3000;
 
